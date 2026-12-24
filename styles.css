@@ -351,6 +351,11 @@ html, body {
 }
 
 /* ===== Search status bar ===== */
+.notice { margin: 0 0 16px; font-size: 13px; color: var(--text-dim); }
+.notice a { color: var(--accent); }
+.semantic-btn { margin-bottom: 14px; }
+.semantic-btn[hidden] { display: none; }
+.semantic-btn:disabled { cursor: default; opacity: .75; }
 .search-status {
   font-size: 13px;
   color: var(--text-dim);

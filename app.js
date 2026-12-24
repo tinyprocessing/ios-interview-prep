@@ -4,9 +4,10 @@
      CATEGORIES = [ { id, en, ru }, ... ]
      DATA = { "<catId>": [ { en:{q,a,d,f}, ru:{q,a,d,f} }, ... ] }
    Search:
-     - Fuzzy (Fuse.js, instant, offline) for typo-tolerant keyword ranking
+     - Fuzzy (Fuse.js, instant, no network) for typo-tolerant keyword ranking
      - Semantic (Transformers.js + precomputed embeddings.json) for
-       meaning-based, cross-lingual ranking — model lazy-loaded on first search
+       meaning-based, cross-lingual ranking — model loaded only when the
+       reader presses the button under the search status
    ============================================================ */
 
 (function () {
@@ -25,7 +26,7 @@
   const I18N = {
     en: {
       brand: "Senior iOS Interview Prep",
-      searchPlaceholder: "Search by meaning or keywords…",
+      searchPlaceholder: "Search questions & answers…",
       unlearnedOnly: "Unlearned only",
       expandAll: "Expand all",
       collapseAll: "Collapse all",
@@ -43,11 +44,14 @@
       docTitle: "Senior iOS Interview Prep — 300 Q&A",
       results: (n) => `${n} result${n === 1 ? "" : "s"}`,
       semanticTag: "semantic",
-      modelLoading: (p) => `🧠 Loading semantic model… ${p}% (one-time ~115 MB, then cached)`,
+      modelOffer: "Search by meaning too (downloads ~140 MB)",
+      modelLoading: (p) => `Loading the model… ${p}%`,
+      modelFailed: "The model didn't load. Try again",
+      noticeText: "Answers are written with the help of AI and only partly checked. Report mistakes in ",
     },
     ru: {
       brand: "Подготовка к Senior iOS интервью",
-      searchPlaceholder: "Поиск по смыслу или ключевым словам…",
+      searchPlaceholder: "Поиск по вопросам и ответам…",
       unlearnedOnly: "Только невыученные",
       expandAll: "Развернуть все",
       collapseAll: "Свернуть все",
@@ -65,7 +69,10 @@
       docTitle: "Подготовка к Senior iOS интервью — 300 вопросов",
       results: (n) => `${n} результат${ruPlural(n)}`,
       semanticTag: "по смыслу",
-      modelLoading: (p) => `🧠 Загрузка семантической модели… ${p}% (один раз ~115 МБ, потом из кеша)`,
+      modelOffer: "Искать и по смыслу (загрузит ~140 МБ)",
+      modelLoading: (p) => `Загрузка модели… ${p}%`,
+      modelFailed: "Модель не загрузилась. Попробовать ещё раз",
+      noticeText: "Ответы написаны с помощью ИИ и проверены частично. Об ошибках пишите в ",
     },
   };
   function ruPlural(n) {
@@ -110,7 +117,9 @@
   // ---- Search infrastructure ----
   let fuse = null;
   let embeddings = null;        // Map id -> { en:Float32Array, ru:Float32Array }
-  let extractorPromise = null;  // lazy Transformers.js pipeline
+  let extractorPromise = null;  // Transformers.js pipeline, created on request
+  let semanticState = "off";    // off | loading | ready | failed
+  let modelProgress = 0;        // percent
   let searchToken = 0;          // guards against stale async results
   let searchDebounce = null;
 
@@ -121,6 +130,7 @@
   const emptyEl = $("#empty");
   const searchEl = $("#search");
   const statusEl = $("#searchStatus");
+  const semanticBtn = $("#semanticBtn");
 
   // ============================================================
   //  Fuse (fuzzy) index
@@ -158,17 +168,15 @@
     return f;
   }
   function loadEmbeddings() {
-    fetch("embeddings.json")
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
+    return fetch("embeddings.json")
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("embeddings.json: " + r.status))))
       .then((data) => {
         const map = new Map();
         data.ids.forEach((id, i) => {
           map.set(id, { en: decodeVec(data.en[i]), ru: decodeVec(data.ru[i]) });
         });
         embeddings = map;
-        if (query) runSearch(); // upgrade current results to hybrid
-      })
-      .catch(() => { embeddings = null; }); // semantic stays off; fuzzy still works
+      });
   }
   function dot(a, b) {
     let s = 0;
@@ -183,7 +191,8 @@
           quantized: true,
           progress_callback: (e) => {
             if (e.status === "progress" && /model_quantized/.test(e.file || "")) {
-              showStatus(t().modelLoading(Math.round(e.progress || 0)));
+              modelProgress = Math.round(e.progress || 0);
+              renderSemanticBtn();
             }
           },
         });
@@ -191,6 +200,28 @@
       });
     }
     return extractorPromise;
+  }
+  // Runs only from the button: nothing is downloaded for semantic search before that.
+  function enableSemantic() {
+    if (semanticState === "loading" || semanticState === "ready") return;
+    semanticState = "loading";
+    modelProgress = 0;
+    renderSemanticBtn();
+    Promise.all([loadEmbeddings(), getExtractor()])
+      .then(() => { semanticState = "ready"; })
+      .catch(() => { semanticState = "failed"; extractorPromise = null; })
+      .then(() => {
+        renderSemanticBtn();
+        if (semanticState === "ready" && query) runSearch();
+      });
+  }
+  function renderSemanticBtn() {
+    semanticBtn.hidden = semanticState === "ready" || (!query && semanticState !== "loading");
+    semanticBtn.disabled = semanticState === "loading";
+    semanticBtn.textContent =
+      semanticState === "loading" ? t().modelLoading(modelProgress)
+      : semanticState === "failed" ? t().modelFailed
+      : t().modelOffer;
   }
   async function embedQuery(text) {
     const ex = await getExtractor();
@@ -202,6 +233,7 @@
   //  Rendering — browse vs search
   // ============================================================
   function render() {
+    renderSemanticBtn();
     if (query) runSearch();
     else renderBrowse();
   }
@@ -238,7 +270,7 @@
     renderOverall();
   }
 
-  // Hybrid search: instant fuzzy, then re-rank with semantics when ready.
+  // Fuzzy search by default; hybrid ranking once the reader has loaded the model.
   function runSearch() {
     const token = ++searchToken;
     const base = baseFiltered();
@@ -252,28 +284,15 @@
       }
     }
 
-    const haveSem = embeddings && extractorReady();
-    if (!haveSem) {
-      // Render fuzzy immediately; kick off semantic in the background.
+    if (semanticState !== "ready") {
       const fuzzyList = base
         .filter((it) => fuzzyRel.has(it.id))
         .sort((a, b) => fuzzyRel.get(b.id) - fuzzyRel.get(a.id))
         .slice(0, MAX_RESULTS);
       renderResults(fuzzyList, false);
-      if (embeddings) ensureSemantic(q, token);
       return;
     }
     rankHybrid(q, token, base, fuzzyRel);
-  }
-
-  let _extractorSettled = false;
-  function extractorReady() { return _extractorSettled; }
-  function ensureSemantic(q, token) {
-    embedQuery(q).then(() => {
-      _extractorSettled = true;
-      showStatus(null);
-      if (token === searchToken && query === q) runSearch();
-    }).catch(() => { showStatus(null); });
   }
 
   function rankHybrid(q, token, base, fuzzyRel) {
@@ -510,6 +529,8 @@
     $("#lblOverall").textContent = s.overallProgress;
     $("#resetProgress").textContent = s.resetProgress;
     emptyEl.textContent = s.empty;
+    $("#noticeText").textContent = s.noticeText;
+    renderSemanticBtn();
     $("#langToggle").textContent = s.langSwitchTo;
   }
   function setLang(next) {
@@ -560,6 +581,7 @@
       render();
     }
   });
+  semanticBtn.addEventListener("click", enableSemantic);
   $("#menuToggle").addEventListener("click", () =>
     $("#sidebar").classList.toggle("open")
   );
@@ -568,5 +590,4 @@
   applyI18n();
   buildFuse();
   render();
-  loadEmbeddings();
 })();
